@@ -27,7 +27,7 @@ wheels = [
 [[package]]
 name = "azure1"
 version = "0.1.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
     { name = "fg-data-profiling" },
     { name = "matplotlib" },

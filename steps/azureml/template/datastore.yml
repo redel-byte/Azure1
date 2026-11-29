@@ -1,0 +1,6 @@
+$schema: https://azuremlschemas.azureedge.net/latest/azureBlob.schema.json
+name: ds_raw_energy_blob
+type: azure_blob
+# Set the ADLS Gen2 account that actually contains the raw CSV.
+account_name: yourstorageaccount
+container_name: raw

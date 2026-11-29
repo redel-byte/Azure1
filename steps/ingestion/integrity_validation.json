@@ -1,0 +1,36 @@
+{
+  "source": "C:\\Users\\Youcode\\Documents\\DEV_AI\\sprint_1\\Azure1\\data\\raw\\dataset-electric.csv",
+  "bytes": 4070265,
+  "sha256": "4EB2B16D42BF07EC41AB55CB842191594CB69452725A6D3C0991658A628FDE84",
+  "md5_base64": "WQjydKtz1erriGVKjSON8w==",
+  "encoding_observed": "ASCII-only, valid UTF-8",
+  "utf8_bom": false,
+  "delimiter": ",",
+  "header": [
+    "Datetime",
+    "PJME_MW"
+  ],
+  "expected_header_exact": true,
+  "data_records": 145366,
+  "blank_records": 0,
+  "bad_column_count": 0,
+  "missing_datetime": 0,
+  "invalid_datetime": 0,
+  "missing_PJME_MW": 0,
+  "invalid_or_nonfinite_PJME_MW": 0,
+  "negative_PJME_MW": 0,
+  "duplicate_timestamp_groups": 4,
+  "duplicate_timestamp_extra_records": 4,
+  "nonhourly_gaps_seconds": {
+    "7200": 30
+  },
+  "min_datetime": "2002-01-01 01:00:00",
+  "max_datetime": "2018-08-03 00:00:00",
+  "format_valid": true,
+  "destination_comparison": {
+    "downloaded_file": "C:\\Users\\Youcode\\Documents\\DEV_AI\\sprint_1\\Azure1\\dataset-electric.csv",
+    "bytes": 4070265,
+    "sha256": "4EB2B16D42BF07EC41AB55CB842191594CB69452725A6D3C0991658A628FDE84",
+    "byte_identical": true
+  }
+}
