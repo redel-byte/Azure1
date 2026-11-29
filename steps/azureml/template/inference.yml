@@ -1,0 +1,54 @@
+$schema: https://azuremlschemas.azureedge.net/latest/pipelineJob.schema.json
+type: pipeline
+display_name: electricity-forecasting-inference
+experiment_name: pl_ml
+settings:
+  default_compute: azureml:electricity-cpu
+  default_datastore: azureml:workspaceblobstore
+  continue_on_step_failure: false
+inputs:
+  history:
+    type: uri_file
+    path: azureml:electricity-consumption-csv:1
+    mode: download
+  request:
+    type: uri_file
+    path: ./inference_example.csv
+    mode: download
+  forecasting_model:
+    type: custom_model
+    path: azureml:forecasting-model-v1:1
+    mode: download
+outputs:
+  predictions:
+    type: uri_folder
+jobs:
+  import_and_prepare_features:
+    type: command
+    code: ./src
+    environment: azureml://registries/azureml/environments/sklearn-1.5/labels/latest
+    inputs:
+      history: ${{parent.inputs.history}}
+      request: ${{parent.inputs.request}}
+    outputs:
+      features:
+        type: uri_folder
+    command: >-
+      python inference.py features
+      --history "${{inputs.history}}"
+      --request "${{inputs.request}}"
+      --output "${{outputs.features}}"
+  score_model:
+    type: command
+    code: ./src
+    environment: azureml://registries/azureml/environments/sklearn-1.5/labels/latest
+    inputs:
+      features: ${{parent.jobs.import_and_prepare_features.outputs.features}}
+      model: ${{parent.inputs.forecasting_model}}
+    outputs:
+      predictions: ${{parent.outputs.predictions}}
+    command: >-
+      python inference.py score
+      --features "${{inputs.features}}"
+      --model "${{inputs.model}}"
+      --output "${{outputs.predictions}}"

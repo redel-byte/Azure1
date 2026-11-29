@@ -1,0 +1,70 @@
+{
+    "$schema": "https://schema.management.azure.com/schemas/2015-01-01/deploymentParameters.json#",
+    "contentVersion": "1.0.0.0",
+    "parameters": {
+        "subscription": {
+            "value": "59b3f2eb-caba-469e-afca-cde678d49c24"
+        },
+        "resourceGroup": {
+            "value": "artiElHabib"
+        },
+        "name": {
+            "value": "ElectricityConsumption"
+        },
+        "version": {
+            "value": "V2"
+        },
+        "location": {
+            "value": "eastus"
+        },
+        "vNetEnabled": {
+            "value": false
+        },
+        "publicNetworkAccess": {
+            "value": true
+        },
+        "privateEndpoints": {
+            "value": []
+        },
+        "gitConfigureLater": {
+            "value": false
+        },
+        "gitRepoType": {
+            "value": "FactoryGitHubConfiguration"
+        },
+        "gitAccountName": {
+            "value": "redel-byte"
+        },
+        "gitRepositoryName": {
+            "value": "Azure1"
+        },
+        "gitCollaborationBranch": {
+            "value": "main"
+        },
+        "gitRootFolder": {
+            "value": "/azure/adf"
+        },
+        "tagsByResource": {
+            "value": {
+                "Microsoft.DataFactory/factories": {
+                    "classe": "articode-formation-dev-ai"
+                }
+            }
+        },
+        "userAssignedIdentitiesStr": {
+            "value": "{\"type\": \"SystemAssigned,UserAssigned\", \"userAssignedIdentities\": {\"\" : {}}}"
+        },
+        "vaultBaseUrl": {
+            "value": ""
+        },
+        "keyName": {
+            "value": ""
+        },
+        "keyVersion": {
+            "value": ""
+        },
+        "enableCMK": {
+            "value": false
+        }
+    }
+}

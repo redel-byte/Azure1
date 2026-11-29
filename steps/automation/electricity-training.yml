@@ -1,0 +1,138 @@
+name: Electricity ingestion and training
+
+on:
+  workflow_dispatch:
+    inputs:
+      register_model:
+        description: Register a version after successful evaluation
+        type: boolean
+        default: false
+      request_uri:
+        description: Optional Azure ML datastore URI for a batch inference request CSV
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: electricity-ingestion-and-training
+  cancel-in-progress: false
+
+jobs:
+  ingest-and-train:
+    runs-on: [self-hosted, linux, azure-private]
+    environment: azure-training
+    timeout-minutes: 180
+    env:
+      RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      FACTORY: ${{ vars.ADF_FACTORY }}
+      WORKSPACE: ${{ vars.AML_WORKSPACE }}
+      COMPUTE: ${{ vars.AML_COMPUTE }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Copy the incoming CSV into a new raw folder
+        id: copy
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${RESOURCE_GROUP:?Set AZURE_RESOURCE_GROUP}" "${FACTORY:?Set ADF_FACTORY}"
+          : "${WORKSPACE:?Set AML_WORKSPACE}" "${COMPUTE:?Set AML_COMPUTE}"
+          raw_folder="$(date -u +%Y/%m/%d)/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          adf=(--resource-group "$RESOURCE_GROUP" --factory-name "$FACTORY" --only-show-errors)
+          run_id=$(az datafactory pipeline create-run "${adf[@]}" \
+            --name pl_ingest_electricity_raw --parameters "{\"rawFolder\":\"$raw_folder\"}" \
+            --query runId -o tsv)
+          : "${run_id:?ADF did not return a run ID}"
+          printf 'ADF run %s, destination raw/%s/dataset-electric.csv\n' "$run_id" "$raw_folder"
+          deadline=$((SECONDS + 3900))
+          while (( SECONDS < deadline )); do
+            status=$(az datafactory pipeline-run show "${adf[@]}" --run-id "$run_id" --query status -o tsv)
+            printf 'ADF %s: %s\n' "$run_id" "$status"
+            case "$status" in
+              Succeeded)
+                printf 'raw_path=%s/dataset-electric.csv\n' "$raw_folder" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              Failed|Cancelled|Canceled) exit 1 ;;
+              Queued|InProgress|Canceling|Cancelling) sleep 20 ;;
+              *) printf 'Unexpected ADF status: %s\n' "$status" >&2; exit 1 ;;
+            esac
+          done
+          printf 'Timed out while waiting for ADF run %s\n' "$run_id" >&2
+          exit 1
+
+      - name: Train and evaluate the model in Azure ML
+        id: train
+        shell: bash
+        working-directory: steps/azureml/template
+        env:
+          RAW_PATH: ${{ steps.copy.outputs.raw_path }}
+        run: |
+          set -euo pipefail
+          : "${RAW_PATH:?The copy did not provide a raw path}"
+          aml=(--resource-group "$RESOURCE_GROUP" --workspace-name "$WORKSPACE" --only-show-errors)
+          input="azureml://datastores/ds_raw_energy_blob/paths/$RAW_PATH"
+          overrides=("settings.default_compute=azureml:$COMPUTE" "inputs.raw_csv.path=$input")
+          az ml job validate "${aml[@]}" --file pipeline.yml --set "${overrides[@]}"
+          job=$(az ml job create "${aml[@]}" --file pipeline.yml --set "${overrides[@]}" --query name -o tsv)
+          : "${job:?Azure ML did not return a job name}"
+          printf 'Azure ML job: %s\n' "$job"
+          az ml job stream "${aml[@]}" --name "$job"
+          status=$(az ml job show "${aml[@]}" --name "$job" --query status -o tsv)
+          printf 'Azure ML %s: %s\n' "$job" "$status"
+          [[ "$status" == Completed ]]
+          printf 'job_name=%s\n' "$job" >> "$GITHUB_OUTPUT"
+
+      - name: Register the evaluated model version
+        if: inputs.register_model
+        id: model
+        shell: bash
+        env:
+          TRAIN_JOB: ${{ steps.train.outputs.job_name }}
+        run: |
+          set -euo pipefail
+          aml=(--resource-group "$RESOURCE_GROUP" --workspace-name "$WORKSPACE" --only-show-errors)
+          child=$(az ml job list "${aml[@]}" --parent-job-name "$TRAIN_JOB" \
+            --query "[?display_name=='train_model' && status=='Completed'].name | [0]" -o tsv)
+          : "${child:?No completed train_model child job found}"
+          version="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          az ml model create "${aml[@]}" --name forecasting-model-v1 --version "$version" \
+            --type custom_model --path "azureml://jobs/$child/outputs/model/paths/model.joblib" \
+            --tags "source_job=$TRAIN_JOB" "source_step=$child" -o none
+          printf 'Registered model forecasting-model-v1:%s\n' "$version"
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Score a batch of forecast timestamps
+        if: inputs.register_model && inputs.request_uri != ''
+        shell: bash
+        working-directory: steps/azureml/template
+        env:
+          RAW_PATH: ${{ steps.copy.outputs.raw_path }}
+          MODEL_VERSION: ${{ steps.model.outputs.version }}
+          REQUEST_URI: ${{ inputs.request_uri }}
+        run: |
+          set -euo pipefail
+          [[ "$REQUEST_URI" == azureml://datastores/*/paths/* ]] || {
+            printf 'request_uri must point to a CSV in an Azure ML datastore\n' >&2
+            exit 1
+          }
+          aml=(--resource-group "$RESOURCE_GROUP" --workspace-name "$WORKSPACE" --only-show-errors)
+          history="azureml://datastores/ds_raw_energy_blob/paths/$RAW_PATH"
+          overrides=("settings.default_compute=azureml:$COMPUTE" "inputs.history.path=$history"
+            "inputs.forecasting_model.path=azureml:forecasting-model-v1:$MODEL_VERSION"
+            "inputs.request.path=$REQUEST_URI")
+          az ml job validate "${aml[@]}" --file inference.yml --set "${overrides[@]}"
+          job=$(az ml job create "${aml[@]}" --file inference.yml --set "${overrides[@]}" --query name -o tsv)
+          : "${job:?Azure ML did not return an inference job name}"
+          printf 'Azure ML inference job: %s\n' "$job"
+          az ml job stream "${aml[@]}" --name "$job"
+          status=$(az ml job show "${aml[@]}" --name "$job" --query status -o tsv)
+          [[ "$status" == Completed ]]

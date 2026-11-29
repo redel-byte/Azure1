@@ -1,0 +1,68 @@
+$schema: https://azuremlschemas.azureedge.net/latest/pipelineJob.schema.json
+type: pipeline
+display_name: electricity-forecasting-training
+experiment_name: pl_ml
+settings:
+  default_compute: azureml:electricity-cpu
+  default_datastore: azureml:workspaceblobstore
+  continue_on_step_failure: false
+inputs:
+  raw_csv:
+    type: uri_file
+    path: azureml:electricity-consumption-csv:1
+    mode: download
+jobs:
+  summarize_data:
+    type: command
+    code: ./src
+    environment: azureml://registries/azureml/environments/sklearn-1.5/labels/latest
+    inputs:
+      raw_csv: ${{parent.inputs.raw_csv}}
+    outputs:
+      statistics:
+        type: uri_folder
+    command: >-
+      python workflow.py summarize
+      --raw-csv "${{inputs.raw_csv}}"
+      --output "${{outputs.statistics}}"
+  prepare_and_split:
+    type: command
+    code: ./src
+    environment: azureml://registries/azureml/environments/sklearn-1.5/labels/latest
+    inputs:
+      raw_csv: ${{parent.inputs.raw_csv}}
+    outputs:
+      split:
+        type: uri_folder
+    command: >-
+      python workflow.py prepare
+      --raw-csv "${{inputs.raw_csv}}"
+      --output "${{outputs.split}}"
+  train_model:
+    type: command
+    code: ./src
+    environment: azureml://registries/azureml/environments/sklearn-1.5/labels/latest
+    inputs:
+      split: ${{parent.jobs.prepare_and_split.outputs.split}}
+    outputs:
+      model:
+        type: uri_folder
+    command: >-
+      python workflow.py train
+      --split "${{inputs.split}}"
+      --output "${{outputs.model}}"
+  score_and_evaluate:
+    type: command
+    code: ./src
+    environment: azureml://registries/azureml/environments/sklearn-1.5/labels/latest
+    inputs:
+      split: ${{parent.jobs.prepare_and_split.outputs.split}}
+      model: ${{parent.jobs.train_model.outputs.model}}
+    outputs:
+      results:
+        type: uri_folder
+    command: >-
+      python workflow.py score
+      --split "${{inputs.split}}"
+      --model "${{inputs.model}}"
+      --output "${{outputs.results}}"

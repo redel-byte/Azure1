@@ -1,273 +1,326 @@
-# Electricity Consumption Forecasting — Azure End-to-End ML Pipeline
+# Hourly Electricity Demand Forecasting on Azure
 
-> **Projet individuel | 23–27 novembre 2026 | Livraison : vendredi 27/11/2026 avant 17h00 (heure de Casablanca)**
->
-> Domaine : prévision de consommation électrique ; stack : Python, Pandas, Scikit-learn, Azure Data Factory, Azure Data Lake Storage Gen2 et Azure Machine Learning Designer.
+This project forecasts hourly electricity demand in megawatts from PJME readings. It validates the original CSV, copies it into Azure Data Lake Storage Gen2 with Azure Data Factory, and uses Azure Machine Learning to train, evaluate, register, and run the forecasting model. The final section shows how to automate those steps with GitHub Actions.
 
-## 1. Contexte et objectif
+The 27 November 2026 redeployment verified ingestion, training, model registration, and batch inference. The Azure screenshots below come from the original setup and the Classic Designer draft. Links to the later v2 jobs identify the completed cloud runs. The GitHub Actions template has been tested locally with simulated Azure CLI responses and still needs cloud configuration.
 
-Dans un scénario fintech, ce projet vise à construire un pipeline de données et de Machine Learning, de l'ingestion CSV jusqu'à l'inférence, pour **prédire la consommation électrique horaire**. Il couvre une expérimentation locale de référence (Phase 1) puis sa reproduction dans Microsoft Azure (Phase 2). La conformité au RGPD, l'auditabilité et la reproductibilité sont des exigences transversales.
-
-**Limite de connaissance :** le fichier CSV n'a pas encore été fourni. Le nom réel de la variable cible, les unités (kWh, kW), la période couverte, le fuseau des horodatages et la fréquence doivent être **confirmés sur le dataset**. Cette documentation ne présuppose aucun résultat numérique.
-
-### Critères de réussite
-
-- Données importées et validées depuis ADF vers `raw/YYYY/MM/DD/` sur ADLS Gen2 sans modification des originaux.
-- Données horaires nettoyées, ordonnées, auditées ; doublons, trous horaires et valeurs aberrantes documentés.
-- Variables calendaires et `lag24`, `lag168`, `roll_24` **causales** construites.
-- Split chronologique **80 % train / 20 % test**, sans shuffle ni transformation apprise sur le test.
-- **LinearRegression** et baseline `lag24` comparées sur **les mêmes observations** avec MAE, RMSE, R², MAPE et figures résiduelles.
-- Pipeline Azure ML Designer exécuté ; data asset, compute, modèle versionné, scoring et pipeline d'inférence démontrés.
-- Paramètres Azure, RGPD, autorisations, versions et preuves de fonctionnement vérifiables.
-
-## 2. Architecture cible
+[1. Local analysis](#1-run-the-local-analysis) · [2. Azure storage](#2-create-the-azure-resources-and-upload-the-csv) · [3. Ingestion](#3-copy-the-file-with-azure-data-factory) · [4–5. Azure ML setup](#4-configure-azure-machine-learning) · [6. Training](#6-train-and-evaluate-the-model) · [7. Model registry](#7-register-the-model) · [8. Inference](#8-run-batch-inference) · [9. Automation](#9-push-the-templates-and-automate-the-workflow) · [10. Template index](#10-template-and-evidence-index)
 
 ```mermaid
 flowchart LR
-  S["CSV source"] --> ADF["Azure Data Factory: Copy Data"]
-  ADF --> RAW["ADLS Gen2: raw/YYYY/MM/DD/"]
-  RAW --> DS["Azure ML: Datastore + Data Asset"]
-  DS --> PREP["Designer / Python: nettoyage + features"]
-  PREP --> SPLIT["Split temporel: 80/20"]
-  SPLIT --> TRAIN["Régression: Train Model"]
-  TRAIN --> SCORE["Score + Evaluate"]
-  SCORE --> REG["Model Registry: forecastingmodelv1"]
-  REG --> INF["Inference Pipeline avec historique"]
+  CSV["Original CSV"] --> Incoming["ADLS Gen2 incoming"]
+  Incoming --> Copy["ADF Copy Data"]
+  Copy --> Raw["ADLS Gen2 raw"]
+  Raw --> Train["Azure ML training and evaluation"]
+  Train --> Registry["Azure ML Model Registry"]
+  Raw --> Inference["Azure ML batch inference"]
+  Registry --> Inference
+  Request["Forecast timestamps CSV"] --> Inference
+  Inference --> Predictions["predictions.csv"]
 ```
 
-**Délimitation :** `raw/` est une zone *immuable*. Les sorties nettoyées et les résultats peuvent être stockés localement et/ou dans `processed/` et `artifacts/` séparés de `raw/`. Les résultats d'entraînement ne doivent pas remplacer les fichiers sources.
+## 1. Run the local analysis
 
-## 3. Arborescence proposée
+1. Install Git and `uv`. The project uses Python 3.12 and the dependencies recorded in `uv.lock`. From the repository root, install them and open the notebook.
 
-```text
-.
-├── README.md
-├── jira_electricity_forecasting_azure_2026.csv
-├── data/
-│   ├── raw/                 # CSV local de développement (non commité si sensible)
-│   └── processed/           # données transformées (générées)
-├── notebooks/
-│   ├── 01_discovery.ipynb
-│   ├── 02_eda.ipynb
-│   └── 03_modeling.ipynb
-├── src/
-│   └── electricity_forecasting/
-│       ├── ingestion.py
-│       ├── cleaning.py
-│       ├── features.py
-│       ├── train.py
-│       ├── evaluate.py
-│       └── inference.py
-├── tests/
-│   ├── test_features.py
-│   └── test_time_split.py
-├── azure/
-│   ├── adf/                 # exports du pipeline et paramètres, sans secrets
-│   └── aml/                 # exports, configurations et captures du Designer
-├── reports/
-│   ├── figures/
-│   ├── metrics/
-│   └── evidence/
-└── artifacts/                # modèle joblib, version de données, métadonnées
+   ```powershell
+   uv sync --locked
+   uv run --with jupyterlab jupyter lab notebooks/workflow.ipynb
+   ```
+
+2. Validate the entire source CSV from the repository root.
+
+   ```powershell
+   uv run --no-project python steps/ingestion/validate_csv.py data/raw/dataset-electric.csv
+   ```
+
+   The file is comma-delimited and UTF-8 compatible. It contains **145,366 data records** with columns `Datetime` and `PJME_MW`. The validator found four repeated timestamp groups and 30 two-hour gaps. Preserve those records in the raw copy. [Full CSV validation](steps/ingestion/csv_validation.json)
+
+3. Run the notebook cells in order. On a different computer, update the original absolute paths in the CSV-loading cell and the `ARTIFACTS` assignment. The notebook explores demand patterns, prepares `lag24`, `lag168`, and `roll_24`, and compares Ridge regression with a baseline that uses the reading from 24 hours earlier. Keep the training and test sets in chronological order. [Analysis notebook](notebooks/workflow.ipynb)
+
+   | Local experiment | MAE (MW) | RMSE (MW) | R² | MAPE |
+   | --- | ---: | ---: | ---: | ---: |
+   | 24-hour lag baseline | 2,183.99 | 3,008.93 | 0.78514 | 6.93% |
+   | Ridge | 1,837.46 | 2,448.86 | 0.85768 | 5.82% |
+
+   The Azure workflow uses a different feature set. Its results are reported in step 6. [Local metrics CSV](artifacts/model_comparison.csv) · [Demand patterns](artifacts/consumption_over_t_h_d_m.png)
+
+![Chronological training and test periods from the local notebook](artifacts/train_test.png)
+
+## 2. Create the Azure resources and upload the CSV
+
+Install Azure CLI with the `datafactory` and `ml` extensions. The PowerShell examples run from the repository root and use the resource names from the 27 November redeployment. Substitute your own names for a separate environment. [Azure CLI installation](https://learn.microsoft.com/en-us/cli/azure/install-azure-cli)
+
+```powershell
+az login --use-device-code
+az account set --subscription formation-devops-simplon
+az extension add --name datafactory
+az extension add --name ml
+
+$sub = az account show --query id -o tsv
+$group = 'artiElHabib'
+$factory = 'adf-electric-elh-ne-2026'
+$storage = 'stelectricelhne2026'
+$workspace = 'aml-electricity-elh-ne-2026'
+$compute = 'electricity-cpu-1core'
+az resource list -g $group --query "[].{Name:name,Type:type,Region:location}" -o table
 ```
 
-> Cette arborescence est **proposée**, pas encore créée. Le présent livrable fournit uniquement le README et le CSV Jira.
+1. Reuse the existing **Resource Group**, **Storage account**, and **Data Factory** when available. For a fresh deployment, create them in **North Europe**. Enable **Hierarchical namespace** under **Storage account → Create → Advanced** to use ADLS Gen2.
+2. Under **Storage account → Data storage → Containers**, create `incoming` and `raw` with private access. The first receives the upload. The second stores dated copies for Azure ML.
+3. Upload the validated file to `incoming/dataset-electric.csv`. Use a machine with network access to the storage account and a role that permits data uploads. If the destination already exists, verify its contents first.
 
-## 4. Démarrage local (Phase 1)
+   ```powershell
+   az storage blob upload --account-name $storage --container-name incoming --name dataset-electric.csv --file data/raw/dataset-electric.csv --auth-mode login --overwrite false
+   ```
 
-### Prérequis
+A `403` can come from either network access or data permissions. Check the storage firewall, private endpoint and DNS, then check data-plane roles in **Access control (IAM)**. The project storage account was returned to private network access after setup. [Azure CLI storage data permissions](https://learn.microsoft.com/en-us/azure/storage/blobs/authorize-data-operations-cli)
 
-- Python 3.11 ou 3.12, Git et un environnement virtuel.
-- Dépendances prévues : `pandas`, `numpy`, `scikit-learn`, `matplotlib`, `seaborn`, `joblib`, `jupyter`.
-- Un fichier CSV avec une colonne `Datetime` et une colonne numérique de consommation à identifier.
+![Private incoming and raw containers in the original ADLS Gen2 account](steps/ingestion/snapshots/05_private_containers.png)
 
-Exemple de préparation avec `uv` :
+Other setup screens show [Hierarchical namespace enabled](steps/ingestion/snapshots/04_storage_hns_security.png) and [the uploaded source file](steps/ingestion/snapshots/06_incoming_uploaded.png).
 
-```bash
-uv venv
-uv pip install pandas numpy scikit-learn matplotlib seaborn joblib jupyter
+## 3. Copy the file with Azure Data Factory
+
+### Create the linked service, datasets, and pipeline
+
+1. Open the factory and choose **Launch Studio → Manage → Linked services → New**. Pick **Azure Data Lake Storage Gen2**. For recurring runs, use the factory's **System-assigned managed identity** with **Storage Blob Data Reader** on `incoming` and **Storage Blob Data Contributor** on `raw`. For private storage, select an Integration Runtime in an ADF **Managed Virtual Network**, approve its `dfs` and `blob` private endpoints, and select **Test connection**. The 27 November deployment used `ir-adls-private` and temporary container-scoped SAS credentials after role assignment was denied. A fresh run needs valid credentials. [ADF ADLS Gen2 connector](https://learn.microsoft.com/en-us/azure/data-factory/connector-azure-data-lake-storage)
+2. In **Author → Datasets**, create both datasets in **Binary** format.
+
+   | Dataset | Container | Directory | File name |
+   | --- | --- | --- | --- |
+   | `ds_incoming_csv_binary` | `incoming` | Container root | `dataset-electric.csv` |
+   | `ds_raw_csv_binary` | `raw` | `2026/11/27` for this run | `dataset-electric.csv` |
+
+3. Create `pl_ingest_electricity_raw`. Add a **Copy Data** activity named `Copy_original_csv`. Select the source and sink datasets and enable **Data consistency verification** in **Settings**. Binary copying preserves the file bytes. The validator in step 1 checks the CSV schema.
+4. Choose **Validate → Publish all → Add trigger → Trigger now**. In **Monitor → Pipeline runs**, confirm that the run and activity succeeded. Check the activity details for one file read, one file written, and **Verified** consistency. [Copy Data sink settings](steps/ingestion/snapshots/21_copy_sink.png) · [Publishing succeeded](steps/ingestion/snapshots/25_publish_success.png)
+
+![Azure Data Factory Copy Data configuration from the original setup](steps/ingestion/snapshots/18_pipeline_copy_definition.png)
+
+### Verify the raw copy
+
+Download the destination file from a machine with read access to private storage. Use the location you set in the sink dataset. The validator should return `byte_identical: true`.
+
+```powershell
+$rawBlob = '2026/11/27/dataset-electric.csv'
+$download = Join-Path $env:TEMP "electricity-raw-$([guid]::NewGuid()).csv"
+az storage blob download --account-name $storage --container-name raw --name $rawBlob --file $download --auth-mode login
+uv run --no-project python steps/ingestion/validate_csv.py data/raw/dataset-electric.csv --compare $download
 ```
 
-Puis déposer le CSV dans `data/raw/`, ne pas le commiter s'il contient des informations sensibles et renseigner son chemin dans le notebook ou le script. Un fichier `pyproject.toml` avec dépendances épinglées sera ajouté lors de l'implémentation pour garantir la reproductibilité.
+Run `8d77aa77-7319-4db0-ae77-5b90fd4714fa` copied **4,070,265 bytes** into `raw/2026/11/27/dataset-electric.csv`. The source and destination shared SHA-256 `4EB2B16D42BF07EC41AB55CB842191594CB69452725A6D3C0991658A628FDE84`. The original 24 November run `7b38554b-ebc4-42ff-beab-afd9b6751bd8` independently recorded the same digest. [27 November run in ADF](https://adf.azure.com/en/monitoring/pipelineruns/8d77aa77-7319-4db0-ae77-5b90fd4714fa?factory=%2Fsubscriptions%2F59b3f2eb-caba-469e-afca-cde678d49c24%2FresourceGroups%2FartiElHabib%2Fproviders%2FMicrosoft.DataFactory%2Ffactories%2Fadf-electric-elh-ne-2026) · [24 November run evidence](steps/ingestion/execution_evidence.json) · [Integrity report](steps/ingestion/integrity_validation.json)
 
-### Étape 1 — Chargement et découverte
+![Original ADF activity details showing success and verified data consistency](steps/ingestion/snapshots/29_copy_details_consistency_verified.png)
 
-1. Lire le CSV avec Pandas.
-2. Faire `pd.to_datetime(df["Datetime"], errors="coerce")` et examiner les dates non parsées.
-3. Contrôler noms de colonnes, `dtypes`, `shape`, `describe()`, valeurs manquantes et période couverte.
-4. Identifier la colonne cible réelle et vérifier qu'elle mesure une consommation comparable dans le temps.
-5. Contrôler la fréquence horaire, le fuseau, les heures dupliquées et les trous temporels.
+See [the original run in ADF Monitor](steps/ingestion/snapshots/30_pipeline_run_succeeded.png) and [the destination CSV in ADLS](steps/ingestion/snapshots/31_raw_destination_file.png).
 
-### Étape 2 — Nettoyage
+### Restore the pipeline from ARM
 
-- Détecter doublons complets et timestamps dupliqués ; ne dédupliquer qu'après identification de leur signification.
-- Identifier valeurs manquantes, consommations négatives, zéros et pics ; distinguer erreur et vraie pointe.
-- Justifier chaque suppression/imputation. Une interpolation utilisant des valeurs futures n'est pas admissible comme feature à l'instant de prévision.
-- Trier par `Datetime` et conserver les comptes de lignes avant/après.
-- Pour les lags, **valider/constituer une grille horaire régulière** en traitant explicitement les changements d'heure ; sinon `shift(24)` signifie 24 lignes et non nécessairement 24 heures.
+1. Extract the [ADF Studio ARM export](steps/datafactory/template/ElectricityConsumption-live-arm.zip). The `factory/` directory defines the factory. The top-level `ARMTemplateForFactory.json` defines the linked service, datasets, and pipeline. Its associated parameters file supplies deployment inputs.
+2. Open **Azure Portal → Deploy a custom template → Build your own template in the editor → Load file**. Load the factory definition if the factory is missing and set the region to `northeurope`. Next, load the top-level workload template and set `factoryName` to the target factory.
+3. Set `ls_adls_energy_properties_typeProperties_url` to `https://<storage-account>.dfs.core.windows.net`. If reproducing the historical account-key configuration, enter the key only in the secure `ls_adls_energy_accountKey` field. Its value is blank in the export. For Managed Identity, configure the linked service in Studio as above.
+4. Review the sink path after import. The ARM export uses `raw/2026/11/24/dataset-electric.csv`. Update the path or apply the parameterized path in step 9. Publish and run one copy before continuing to Azure ML. [Manual ARM deployment for ADF](https://learn.microsoft.com/en-us/azure/data-factory/continuous-integration-delivery-manual-promotion)
 
-### Étape 3 — EDA
+The [legacy factory template](steps/datafactory/template/template.json) and [parameter file](steps/datafactory/template/parameters.json) are also included. Review their old East US default and Git settings before using them.
 
-- Série temporelle et zooms pertinents ; comparaison heure de la journée, jour de la semaine et mois.
-- Graphiques enregistrés dans `reports/figures/` avec titres, axes et unités.
-- Compte rendu sur tendance, saisonnalités, ruptures, pics et couverture de la série.
+## 4. Configure Azure Machine Learning
 
-### Étape 4 — Feature engineering
+Create or reuse a Workspace in **North Europe**, a CPU compute cluster, and a Datastore named `ds_raw_energy_blob` pointed at the `raw` container. The Workspace holds jobs and models. The compute cluster runs the Python stages. The Datastore gives the storage location a stable name.
 
-Créer : `Hour`, `DayOfWeek`, `Month`, `Year`, `IsWeekend` ; côté Designer, compléter si utile par `Quarter` et `DayOfYear`.
-
-Pour une prévision **une heure / une ligne à la fois**, avec `target` comme consommation mesurée :
-
-```python
-# Après validation de la grille horaire et tri chronologique.
-df["lag24"] = df["target"].shift(24)
-df["lag168"] = df["target"].shift(168)
-df["roll_24"] = df["target"].shift(1).rolling(24).mean()
+```powershell
+$tpl = 'steps/azureml/template'
+$aml = @('--subscription', $sub, '--resource-group', $group, '--workspace-name', $workspace)
+az ml workspace show --subscription $sub -g $group -n $workspace --query '{name:name,location:location}'
+az ml compute list @aml -o table
+az ml datastore show @aml -n ds_raw_energy_blob --query '{name:name,account_name:account_name,container_name:container_name}'
 ```
 
-`target` est ici un **placeholder**, à remplacer par le nom réel de la colonne. `shift(1)` sur la moyenne glissante est essentiel : la consommation à prédire à t ne peut pas servir à la feature de t. Pour l'inférence, conserver l'historique suffisant et définir clairement la cible temporelle (t, t+1, ou autre horizon). Les variables catégorielles, si utilisées comme catégories, peuvent être encodées dans un pipeline fit sur train uniquement.
+Run the corresponding creation commands for any missing resources. Use a unique Workspace name. Update `$workspace` and `$aml` if the name changes.
 
-### Étape 5 — Préparation pour l'apprentissage
-
-- Définir `y` (consommation) et `X` (features exclusivement connues à l'instant prédit).
-- Écarter les premières observations sans historique ; répercuter **le même masque de lignes** aux deux modèles.
-- Split chronologique 80/20 **après tri** et sans permutation :
-
-```python
-cut = int(len(df) * 0.80)
-train, test = df.iloc[:cut], df.iloc[cut:]
-assert train["Datetime"].max() < test["Datetime"].min()
+```powershell
+az ml workspace create -f "$tpl/workspace.yml" --subscription $sub -g $group -n $workspace
+az ml compute create @aml -f "$tpl/compute.yml"
+az ml datastore create @aml -f "$tpl/datastore.yml" --set "account_name=$storage"
 ```
 
-- Faire `fit` des éventuels imputers/scalers/encodeurs **sur train seulement** ; appliquer `transform` à test.
-- Conserver `date_min_train`, `date_max_train`, `date_min_test`, `date_max_test`, cardinalités et version du fichier.
+- `compute.yml` defines `electricity-cpu` on `Standard_DS11_v2`, scaling from zero to one node. Check regional and VM-family quotas. The two-core cluster hit `ClusterCoreQuotaReached` in the recorded deployment, and the training run succeeded on `electricity-cpu-1core` using `Standard_D1_v2`. Set `$compute` to the available cluster you intend to use. [DSv2 quota screenshot](steps/azureml/snapshots/29_dsv2_family_six_used_zero_available.jpg)
+- Give the Azure ML job identity access to the `raw` data and check the private network route. A machine submitting templates with local code or downloading outputs also needs access to Workspace storage. [Azure ML data access](https://learn.microsoft.com/en-us/azure/machine-learning/how-to-read-write-data-v2?view=azureml-api-2)
 
-### Étape 6 — Modèle, baseline et métriques
+![Azure ML Workspace in North Europe during the original setup](steps/azureml/snapshots/11_workspace_north_europe_succeeded.jpg)
 
-- **Baseline :** `prediction_t = lag24_t`.
-- **Modèle :** `sklearn.linear_model.LinearRegression` (avec transformations encapsulées dans `Pipeline` / `ColumnTransformer` si besoin).
-- Évaluer les deux **sur exactement les mêmes timestamps de test**.
+## 5. Register the raw CSV as a Data Asset
 
-| Métrique | Interprétation | Attention |
-|---|---|---|
-| MAE | Erreur absolue moyenne | Unité de la cible |
-| RMSE | Racine de l'erreur quadratique moyenne | Sensible aux grandes erreurs |
-| R² | Part de variabilité expliquée par rapport à une moyenne | Peut être négatif sur test |
-| MAPE | Erreur absolue moyenne relative en % | Indéfinie mathématiquement si `y_true = 0` ; documenter une stratégie ou reporter une métrique alternative |
+Use the path that passed the integrity check. The Datastore already identifies the `raw` container, so the path starts at the date folder.
 
-Comparer les résultats dans `reports/metrics/model_comparison.csv`, tracer réel vs prédit, résidus dans le temps, histogramme des erreurs et analyser les jours/heures atypiques. **Aucun seuil de performance n'est imposé dans le sujet** : la conclusion doit rapporter les métriques réelles, notamment si le modèle est moins bon que la baseline.
+```powershell
+$rawBlob = '2026/11/27/dataset-electric.csv'
+$rawUri = "azureml://datastores/ds_raw_energy_blob/paths/$rawBlob"
+$dataVersion = '1'
+az ml data show @aml -n electricity-consumption-csv -v $dataVersion --query path -o tsv
+```
 
-## 5. Déploiement sur Microsoft Azure (Phase 2)
+Reuse the Data Asset version if it points to the correct file. Choose a new version when registering a different file and carry that version into training and inference.
 
-### Ressources imposées
+```powershell
+az ml data create @aml -f "$tpl/data.yml" --version $dataVersion --path $rawUri
+$dataAsset = "azureml:electricity-consumption-csv:$dataVersion"
+```
 
-| Ressource | Configuration attendue |
-|---|---|
-| Région | **North Europe** |
-| Azure Data Factory | Pipeline `Copy Data` pour CSV |
-| ADLS Gen2 | Hierarchical namespace activé ; arborescence `raw/YYYY/MM/DD/` |
-| Azure ML | Workspace + datastore ADLS Gen2 + data asset CSV |
-| Azure ML Compute | CPU, **Standard_DS11_v2**, **2 vCPU / 14 GiB RAM**, min **0**, max **1**, autoscaling |
-| Azure ML Designer | Pipeline de préparation / entraînement / évaluation / inférence |
-| Azure ML SDK | **Bonus**, v2 `azure-ai-ml` si implémenté |
+![Azure ML preview of the raw CSV showing Datetime and PJME_MW](steps/azureml/snapshots/24_raw_csv_preview_verified.jpg)
 
-**Risque de disponibilité :** Microsoft classe désormais la famille DSv2 parmi les séries ayant une annonce de retrait. La taille exacte `Standard_DS11_v2` est néanmoins celle du cahier des charges. Vérifier sa disponibilité et les quotas dans **North Europe**, conserver une capture ; ne changer de taille qu'avec accord pédagogique et documenter tout écart.
+The original setup also captured [Azure ML Datastore creation](steps/azureml/snapshots/23_blob_datastore_created_success.jpg).
 
-### Séquence d'implémentation
+## 6. Train and evaluate the model
 
-1. **ADF — Ingestion :** créer factory, linked services source et ADLS, datasets CSV, activité `Copy Data`, exécution et vérification du run.
-2. **Data Lake :** enregistrer les octets source sous `raw/YYYY/MM/DD/` (date d'ingestion) et préserver les fichiers originaux ; conserver horodatage et identifiant d'exécution.
-3. **Azure ML :** workspace en North Europe ; datastore sur ADLS ; cluster CPU avec bornes 0 et 1 ; data asset versionné sur les fichiers raw.
-4. **Designer — Canvas :** brancher l'asset ; `Summarize Data`, `Clean Missing Data` si pertinent, `Remove Duplicate Rows`, `Edit Metadata`, `Execute Python Script` pour features.
-5. **Sélection et split :** `Select Columns in Dataset` ; `Split Data` 80/20. Désactiver toute randomisation **ne suffit que si l'ordre en entrée est réellement conservé** ; la séparation par **condition de date** (`Relative Expression`) ou une séparation déterministe contrôlée via Python peut être plus sûre. Vérifier les bornes des deux sorties.
-6. **Entraînement :** algorithme de régression compatible, `Train Model`, `Score Model`, puis `Evaluate Model` ; ajouter un calcul explicite des métriques non fournies par le module.
-7. **Modèle :** enregistrer `forecastingmodelv1` avec métadonnées de provenance (version asset, run ID, métriques, features).
-8. **Inférence :** suivre, **si disponible dans la version Designer utilisée**, `Create inference pipeline` → `Real-time inference pipeline` ; supprimer les composants training/evaluation et conserver entrée, transformations, `Score Model` et sortie. Tester sur des données inédites avec historique.
+The completed cloud training uses `pipeline.yml` and `src/workflow.py` under `steps/azureml/template/`. Preserve that folder structure so Azure ML can upload the code. [Training template](steps/azureml/template/pipeline.yml) · [Training implementation](steps/azureml/template/src/workflow.py)
 
-### ⚠ Compatibilité Designer classique / Designer v2
+```powershell
+$dataAsset = "azureml:electricity-consumption-csv:$dataVersion"
+$trainArgs = @('--set', "settings.default_compute=azureml:$compute", "inputs.raw_csv.path=$dataAsset")
+az ml job validate @aml -f "$tpl/pipeline.yml" @trainArgs
+$trainJob = az ml job create @aml -f "$tpl/pipeline.yml" @trainArgs --query name -o tsv
+az ml job stream @aml -n $trainJob
+az ml job show @aml -n $trainJob --query status -o tsv
+az ml job list @aml --parent-job-name $trainJob -o table
+```
 
-Le sujet mentionne les **composants préconstruits classiques** de Designer et la commande de création d'un pipeline d'inférence temps réel. Ils restent documentés, mais **les composants classiques (v1) ne peuvent pas être combinés aux composants custom (v2)** et **ne se déploient pas directement sur les Managed Online Endpoints v2**. Un pipeline d'inférence classique n'est donc **pas synonyme** d'un endpoint managé v2. Pour la mise en production moderne : reconditionner le prétraitement et le modèle en composant / scoring script compatible v2, si requis et autorisé. L'exigence minimale ici est de **démontrer le pipeline d'inférence demandé** et de déclarer honnêtement la compatibilité réelle.
+Wait for **Completed** and check all four child jobs.
 
-### Ingestion, orchestration et audit
+| Stage | What it does |
+| --- | --- |
+| `summarize_data` | Writes descriptive statistics to `summary.csv` and reports missing or invalid values and identical rows in `quality.json`. |
+| `prepare_and_split` | Parses the columns, drops invalid values and identical rows, sorts the readings, and builds 13 features. `Lag_1`, `Lag_24`, and `Lag_168` use exact prior timestamps. The chronological split is approximately 80/20 and keeps records at the boundary timestamp together. |
+| `train_model` | Fits `Ridge(alpha=0.001)` and writes `model.joblib`. |
+| `score_and_evaluate` | Scores the test set and writes `predictions.csv` and `metrics.json`. |
 
-L'orchestration minimale exigée est la copie par ADF et un job Azure ML reproductible. Une orchestration complète *ADF → job Azure ML* est possible selon les droits et le temps disponibles, mais **une liaison automatique opérationnelle entre ADF et Azure ML n'est pas supposée** tant qu'elle n'a pas été configurée et testée. Pour chaque run : stocker source, destination, date, run ID, statut, versions de données et modèle.
+Local verification of the Azure template placed the last training row at `2015-04-11 09:00:00` and the first test row at `2015-04-11 10:00:00`. In Azure ML Studio, open **Jobs → score_and_evaluate → Outputs + logs**. The recorded cloud training run produced the following results on **29,022** test rows.
 
-## 6. Sécurité, confidentialité et RGPD
+| Cloud metric | Value |
+| --- | ---: |
+| MAE | 776.52 MW |
+| RMSE | 994.92 MW |
+| R² | 0.97651 |
 
-- **Qualification des données :** des consommations agrégées peuvent ne pas identifier de personnes, mais un suivi fin de foyers/compteurs peut devenir une donnée personnelle. Documenter finalité, base légale applicable et minimisation selon le jeu effectivement reçu.
-- **Accès :** Microsoft Entra ID / managed identities lorsque possible, Azure RBAC au moindre privilège, secrets dans un coffre approprié, aucun token ou mot de passe dans Git/captures.
-- **Protection :** chiffrement en transit (TLS) et au repos, maîtrise de l'accès réseau et journalisation des opérations sensibles.
-- **Rétention :** définir une période de conservation et les règles d'effacement si données personnelles ; éviter les copies incontrôlées dans notebooks/artefacts.
-- **Localisation :** créer les ressources demandées en North Europe ; vérifier également les traitements, sauvegardes et éventuels transferts selon la politique applicable. Une région UE ne garantit pas à elle seule la conformité RGPD.
-- **Traçabilité :** conserver choix de nettoyage, versions d'assets/modèles, logs ADF/AML, métriques et captures non sensibles.
+These results measure forecasts made with access to actual earlier readings. [Cloud metrics JSON](steps/redeployment/training_metrics.json) · [Completed cloud training job](https://ml.azure.com/runs/electricity-training-20261127-1core?wsid=%2Fsubscriptions%2F59b3f2eb-caba-469e-afca-cde678d49c24%2Fresourcegroups%2FartiElHabib%2Fworkspaces%2Faml-electricity-elh-ne-2026)
 
-## 7. Qualité, tests et définition de terminé
+### Reproduce the original Classic Designer draft
 
-- **Qualité :** schéma de CSV conforme, dates parseables, contrôles sur duplications, négatifs, manque de lignes et monotonie temporelle.
-- **Fuites de données :** features calculées uniquement depuis le passé et aucun `fit` de préprocesseur sur test.
-- **Comparabilité :** baseline et régression évaluées sur dates identiques.
-- **Infrastructure :** région, taille VM, min/max nodes, autoscaling, data asset et run enregistrés.
-- **Inférence :** sortie de scoring testée, contrat de données et besoin d'historique documentés.
-- **Audit :** pas de secrets versionnés ; preuves des runs, métriques et limites accessibles.
+In the historical workspace `aml-electricity-ne-v2`, open **Designer → Pipeline drafts → Electricity Forecasting - Training Template → Clone** if the draft is available. Choose a valid compute target before submitting. The old draft referenced the unavailable `ElectricityConsumtionCC`.
 
-## 8. Planning de livraison (5 jours ouvrés)
+To rebuild the graph, start with the Dataset. Add **Summarize Data**, **Clean Missing Data**, **Remove Duplicate Rows**, **Edit Metadata**, and **Execute Python Script** for feature engineering. Follow with **Select Columns in Dataset**, **Split Data**, **Linear Regression** and **Train Model**, then **Score Model** and **Evaluate Model**. Set `PJME_MW` as the label. Set the first output fraction to 0.8, turn off randomization, and verify that the latest training timestamp precedes the earliest test timestamp. The completed training run above uses YAML v2 jobs. [Classic feature script](steps/designer/feature_engineering_classic.py) · [Chronology check](steps/designer/verify_chronology_classic.py) · [Azure ML Designer](https://learn.microsoft.com/en-us/azure/machine-learning/concept-designer?view=azureml-api-2)
 
-| Jour | Priorité de réalisation | Jalon attendu |
-|---|---|---|
-| **Lun 23/11** | Initialisation, découverte, audit et politique RGPD initiale | Données comprises ; structure prête |
-| **Mar 24/11** | Nettoyage, EDA, lags et split chronologique | Dataset prêt pour l'entraînement |
-| **Mer 25/11** | Baseline, régression, métriques + démarrage ADF/ADLS | Résultats locaux et ingestion configurée |
-| **Jeu 26/11** | ADF, raw/, workspace, compute, datastore et Designer | Pipeline cloud exécutable |
-| **Ven 27/11** | Train/Score/Evaluate, registry, inference, vérification RGPD, documentation et démo | **Dépôt finalisé idéalement à 16h30 ; échéance ferme avant 17h00** |
+![Original Classic Designer training graph](steps/designer/snapshots/10_training_draft_full_graph.jpg)
 
-**Priorisation :** terminer les obligations **High** avant le bonus SDK **Low** ; garder une marge pour quotas Azure, permissions, exécutions et captures.
+See [the saved draft](steps/designer/snapshots/42_training_template_visible_in_pipeline_drafts.jpg), [the 80% split with randomization disabled](steps/designer/snapshots/15_split_rows_80_percent_no_randomization.jpg), and [Designer graph validation](steps/designer/snapshots/24_graph_validation_passed.jpg).
 
-## 9. Gestion du projet avec Jira Cloud
+## 7. Register the model
 
-Le fichier `jira_electricity_forecasting_azure_2026.csv` fournit la hiérarchie **Epic → Task → Sub-task**, les dates, les priorités, les labels et les descriptions avec critères d'acceptation. L'estimation en heures est incluse dans les descriptions pour ne pas dépendre d'un champ de time tracking facultatif. Les tickets sont **non assignés** : aucune adresse Atlassian personnelle n'est supposée.
+Open the successful training run in Azure ML Studio. Select its `train_model` child and register the `model` output. The documented model is `forecasting-model-v1:1`, registered from child job `5639aa9c-849b-45aa-93ea-26f7146e570e` in `electricity-training-20261127-1core`.
 
-### Import recommandé : nouveau projet/espace Jira Software (Kanban)
+For a new run, set `$trainJob` to its parent job name. The commands find the completed training child and register its output under a new model version.
 
-1. Dans Jira Cloud, accéder à **Create space / Create project → Import data → CSV** (ou **Settings → System → External System Import → CSV**, selon l'accès et l'interface). Pour conserver la hiérarchie à plusieurs niveaux, **ne pas utiliser l'import rapide « Create work items from CSV »**.
-2. Choisir un **projet Jira Software Kanban**, avec les work types **Epic**, **Task** et **Sub-task** activés. Utiliser le CSV complet en UTF-8, séparateur **virgule**.
-3. Mapper exactement les en-têtes de la table suivante. Dans le mapping des valeurs, associer les types/valeurs aux noms visibles dans votre Jira (les noms peuvent être localisés).
-4. Régler le format des dates sur **`yyyy-MM-dd`** pour la colonne `Due date` dans l'assistant d'import ; si cette option n'est pas proposée, convertir les dates au format affiché dans l'assistant avant import.
-5. Vérifier en **preview** qu'un Task enfant pointe sur un Epic et qu'une Sub-task pointe sur un Task ; contrôler au moins un élément par niveau avant de confirmer.
+```powershell
+$child = az ml job list @aml --parent-job-name $trainJob --query "[?display_name=='train_model' && status=='Completed'].name | [0]" -o tsv
+if (-not $child) { throw 'The completed train_model child job was not found.' }
+$modelVersion = Read-Host 'New model version'
+$modelUri = "azureml://jobs/$child/outputs/model/paths/model.joblib"
+az ml model create @aml -n forecasting-model-v1 --version $modelVersion --type custom_model --path $modelUri --tags "source_job=$trainJob" "source_step=$child"
+az ml model show @aml -n forecasting-model-v1 --version $modelVersion --query '{name:name,version:version,tags:tags}'
+```
 
-| En-tête dans le CSV | Champ cible dans Jira Cloud | Obligatoire ? |
-|---|---|---|
-| `Work item ID` | **Work item ID** (ou `Issue ID` si interface historique) | Oui pour la hiérarchie |
-| `Work type` | **Work type** / `Issue Type` | Oui pour la hiérarchie |
-| `Summary` | **Summary** | **Toujours** |
-| `Description` | **Description** | Recommandé |
-| `Parent` | **Parent** | Oui pour les enfants |
-| `Priority` | **Priority** | Recommandé, mapper High/Medium/Low |
-| `Due date` | **Due date** | Recommandé, format `yyyy-MM-dd` |
-| `Labels` | **Labels** | Recommandé |
+The optional SDK check reads the documented training run and model from Azure using the signed-in CLI account. [SDK verification script](steps/azureml/template/verify_azure_assets.py) · [Register models from job outputs](https://learn.microsoft.com/en-us/azure/machine-learning/how-to-manage-models?view=azureml-api-2)
 
-**Note :** `Work item ID` et `Parent` sont des **identifiants temporaires internes d'import**, pas les clés définitives `PROJET-123`. Jira attribue les nouvelles clés après import. Les dépendances textuelles figurant dans les descriptions ne créent pas automatiquement des liens « Blocks ». Les Epics sont planifiés sur leur date de fin ; le détail de la journée est dans leurs Tasks / Sub-tasks. Aucune colonne non standard comme `Epic Link`, `Parent Link`, `Sprint` ou `Story Points` n'est requise pour cette importation. Selon le plan Jira et la configuration existante, les champs requis et types disponibles peuvent nécessiter une correspondance supplémentaire.
+```powershell
+uv run --no-project --with azure-ai-ml --with azure-identity python "$tpl/verify_azure_assets.py" --subscription-id $sub --resource-group $group --workspace-name $workspace --job electricity-training-20261127-1core
+```
 
-## 10. Livrables de soutenance
+## 8. Run batch inference
 
-1. Code/notebooks Python avec EDA, cleaning, features, split et comparaison baseline/régression.
-2. Fichier de résultats MAE, RMSE, R², MAPE ; courbe réel-prédit et analyse résiduelle.
-3. Captures ou exports ADF Copy Data, Data Lake `raw/`, datastore, data asset et compute cluster.
-4. Designer : canvas d'entraînement, sortie Evaluate, modèle enregistré `forecastingmodelv1`, canvas et test d'inférence.
-5. README, notes RGPD et checklist end-to-end ; dépôt Git sans données ni identifiants sensibles.
-6. (Bonus) script SDK Azure ML v2 documenté si les exigences obligatoires sont terminées.
+Prepare a CSV with a `Datetime` header and the requested timestamps. The model requires measured demand from 1, 24, and 168 hours before each target. The batch uses history from before the earliest requested timestamp. Start with the bundled single-timestamp request. [Sample inference request](steps/azureml/template/inference_example.csv)
 
-## 11. Références officielles
+The batch template runs `import_and_prepare_features` and then `score_model` using the registered model. It writes a `predictions.csv` with `Datetime` and `Predicted_MW`. The default request is in the template directory. For a CSV already stored in Azure, append an `inputs.request.path` override containing its Azure ML Datastore URI to `$inferArgs`. [Batch inference template](steps/azureml/template/inference.yml) · [Inference implementation](steps/azureml/template/src/inference.py)
 
-- [Atlassian — Prepare a CSV file for import](https://support.atlassian.com/jira-software-cloud/docs/prepare-a-csv-file-for-import/)
-- [Atlassian — Import data to a Jira Software project](https://support.atlassian.com/jira-software-cloud/docs/import-data-to-a-software-project-using-a-csv-file/)
-- [Atlassian — Map CSV data to Jira fields](https://support.atlassian.com/jira-software-cloud/docs/mapping-csv-data-to-jira-fields/)
-- [Azure ML — Designer v2](https://learn.microsoft.com/en-us/azure/machine-learning/concept-designer?view=azureml-api-2)
-- [Azure ML — Split Data](https://learn.microsoft.com/en-us/azure/machine-learning/component-reference/split-data?view=azureml-api-2)
-- [Azure ML — Classic component reference](https://learn.microsoft.com/en-us/azure/machine-learning/component-reference/component-reference?view=azureml-api-2)
-- [Azure VMs — DSv2 family and lifecycle](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/memory-optimized/dv2-dsv2-series-memory)
-- [Azure Data Factory — ADLS Gen2 connector](https://learn.microsoft.com/en-us/azure/data-factory/connector-azure-data-lake-storage)
-- [Azure Data Factory — Security guidance](https://learn.microsoft.com/en-us/azure/data-factory/secure-your-azure-data-factory)
+```powershell
+$modelVersion = '1'
+$inferArgs = @('--set', "settings.default_compute=azureml:$compute", "inputs.history.path=$dataAsset", "inputs.forecasting_model.path=azureml:forecasting-model-v1:$modelVersion")
+az ml job validate @aml -f "$tpl/inference.yml" @inferArgs
+$inferJob = az ml job create @aml -f "$tpl/inference.yml" @inferArgs --query name -o tsv
+az ml job stream @aml -n $inferJob
+az ml job show @aml -n $inferJob --query status -o tsv
+az ml job download @aml -n $inferJob --output-name predictions --download-path ./predictions
+```
 
----
+The Azure job `electricity-inference-20261127` initially queued because the regional core quota was full. A later check showed **Completed** for the job and both child jobs. The original client received `AuthorizationFailure` when downloading the output from private Workspace storage. To inspect the CSV, rerun the download from a machine with private network access and appropriate storage permissions. [Completed batch inference job](https://ml.azure.com/runs/electricity-inference-20261127?wsid=%2Fsubscriptions%2F59b3f2eb-caba-469e-afca-cde678d49c24%2Fresourcegroups%2FartiElHabib%2Fworkspaces%2Faml-electricity-elh-ne-2026)
 
-**Statut :** planification initiale, sans dataset ni ressources Azure encore vérifiés. Les métriques finales et captures seront renseignées après implémentation.
+## 9. Push the templates and automate the workflow
+
+Git stores the templates. ADF performs ingestion and Azure ML executes the jobs. GitHub Actions coordinates the services and submits the training code from the selected commit.
+
+### Parameterize the ADF destination
+
+The published pipeline uses the fixed folder `2026/11/27`. Apply the following changes before running the automation.
+
+1. In **ADF Studio → Author → Datasets → ds_raw_csv_binary**, add a String parameter named `rawFolder`. Under **Connection → File path → Directory**, choose **Add dynamic content** and enter `@dataset().rawFolder`. Keep the container `raw` and the filename `dataset-electric.csv`.
+2. In `pl_ingest_electricity_raw`, add a String parameter named `rawFolder`. Under **Copy_original_csv → Sink → Dataset properties**, pass `@pipeline().parameters.rawFolder` into the Dataset parameter.
+3. Choose **Validate → Publish all**. Use **Trigger now** with a test folder such as `2026/11/27/manual-check`. Confirm the run succeeded and the file exists. Each automated run uses its own `raw/YYYY/MM/DD/<run-id>-<attempt>/dataset-electric.csv`. [ADF parameters and expressions](https://learn.microsoft.com/en-us/azure/data-factory/how-to-expression-language-functions)
+
+### Set up GitHub authentication and the runner
+
+1. Have the Azure administrator configure a **Microsoft Entra application and service principal** with a **federated credential** for your GitHub repository and the `azure-training` Environment. Grant the identity access to launch and monitor the ADF pipeline and run and read jobs in the Azure ML Workspace. Include model registration permission if you intend to use it. Give the job identities the appropriate permissions on the data. [GitHub OIDC with Azure](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-azure)
+2. In **GitHub → Settings → Environments → azure-training**, add `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID` as Environment Secrets. Add the following Environment Variables, using the actual Azure names if they differ.
+
+   | Variable | Value from the reported deployment |
+   | --- | --- |
+   | `AZURE_RESOURCE_GROUP` | `artiElHabib` |
+   | `ADF_FACTORY` | `adf-electric-elh-ne-2026` |
+   | `AML_WORKSPACE` | `aml-electricity-elh-ne-2026` |
+   | `AML_COMPUTE` | `electricity-cpu-1core` |
+
+3. Connect a Linux **self-hosted runner** with the label `azure-private`. Install Azure CLI and the `datafactory` and `ml` extensions. The runner needs network and DNS access to private workspace storage and connectivity to GitHub, Entra, and Azure management APIs. Restrict it to trusted repositories and authorized branches. [GitHub self-hosted runners](https://docs.github.com/en/actions/hosting-your-own-runners/managing-self-hosted-runners/about-self-hosted-runners) · [Azure ML private workspaces](https://learn.microsoft.com/en-us/azure/machine-learning/how-to-secure-workspace-vnet?view=azureml-api-2)
+
+### Push, run manually, and schedule
+
+Review the Git remote and the files you plan to share. Check the deployment details visible in screenshots before sharing the repository outside your organization. Keep credentials and downloaded model files out of Git.
+
+```powershell
+New-Item -ItemType Directory -Path .github/workflows -Force | Out-Null
+Copy-Item steps/automation/electricity-training.yml .github/workflows/electricity-training.yml
+
+git remote -v
+git status --short
+git add -- README.md pyproject.toml uv.lock steps .github/workflows/electricity-training.yml
+git diff --cached --name-status
+git diff --cached --stat
+git commit -m "Document and automate Azure electricity forecasting"
+git push -u origin HEAD
+```
+
+If `git status` shows the deleted starter files `app.py`, `notebooks/EDA.ipynb`, or `src/azure1/__init__.py`, stage those deletions with the cleanup commit. Review any other local notebook and metrics edits before committing them.
+
+1. Merge to the default branch, then open **GitHub → Actions → Electricity ingestion and training → Run workflow**. Start with default options. The workflow waits for ADF to report `Succeeded` before submitting training on the raw file from that run.
+2. Verify the ADF run ID and Azure ML job name in the GitHub logs. Confirm **Succeeded** in ADF Monitor and **Completed** in Azure ML Jobs. Review the evaluation metrics.
+3. Enable `register_model` during manual dispatch to register a new model version. To also run batch scoring, set `request_uri` to the Datastore URI of an uploaded timestamp CSV. The workflow uses that run's model and raw history.
+4. After the manual run passes, add `schedule` under `on` alongside the existing `workflow_dispatch` block. This example runs ingestion and training on Mondays at 05:15 UTC from the default branch. Arrange for the updated history CSV to arrive in `incoming` before the scheduled start. Use the manual dispatch inputs for registration and batch inference.
+
+   ```yaml
+     schedule:
+       - cron: "15 5 * * 1"
+   ```
+
+To pause the schedule, remove that block or disable the workflow from **Actions**. [Automation template](steps/automation/electricity-training.yml) · [Azure ML and GitHub Actions](https://learn.microsoft.com/en-us/azure/machine-learning/how-to-github-actions-machine-learning) · [GitHub Actions scheduling](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)
+
+## 10. Template and evidence index
+
+| File or folder | Purpose |
+| --- | --- |
+| [dataset-electric.csv](data/raw/dataset-electric.csv) · [validate_csv.py](steps/ingestion/validate_csv.py) | Original data and full-file validation. |
+| [workflow.ipynb](notebooks/workflow.ipynb) · [artifacts](artifacts/) | Local analysis, baseline, regression, figures, and local metrics. |
+| [ADF ARM export](steps/datafactory/template/ElectricityConsumption-live-arm.zip) · [Copy Data JSON](steps/ingestion/pl_ingest_electricity_raw.json) | Restore the Data Factory workload or reuse the Copy Data definition. |
+| [workspace.yml](steps/azureml/template/workspace.yml) · [compute.yml](steps/azureml/template/compute.yml) · [datastore.yml](steps/azureml/template/datastore.yml) · [data.yml](steps/azureml/template/data.yml) | Define the Azure ML Workspace, compute cluster, Datastore, and Data Asset. |
+| [pipeline.yml](steps/azureml/template/pipeline.yml) · [workflow.py](steps/azureml/template/src/workflow.py) | Run training and evaluation. |
+| [inference.yml](steps/azureml/template/inference.yml) · [inference.py](steps/azureml/template/src/inference.py) · [inference_example.csv](steps/azureml/template/inference_example.csv) | Score requested hours using historical readings and a registered model. |
+| [Classic feature script](steps/designer/feature_engineering_classic.py) · [Observed Classic script](steps/designer/feature_engineering_observed.py) · [Chronology check](steps/designer/verify_chronology_classic.py) | Rebuild or inspect the Designer draft. |
+| [SDK verification](steps/azureml/template/verify_azure_assets.py) · [Azure training metrics](steps/redeployment/training_metrics.json) | Verify the registered model and inspect the documented training results. |
+| [electricity-training.yml](steps/automation/electricity-training.yml) | Automate cloud ingestion, training, evaluation, and optional registration and inference. |
+
+A complete run leaves an ADF run ID, a raw file path and checksum, a training run with its metrics, a registered model version, and an inference run with a predictions output. Keep those records together when repeating the project.

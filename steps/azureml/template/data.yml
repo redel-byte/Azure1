@@ -1,0 +1,6 @@
+$schema: https://azuremlschemas.azureedge.net/latest/data.schema.json
+name: electricity-consumption-csv
+version: "1"
+type: uri_file
+# Set the actual path relative to the raw container when restoring.
+path: azureml://datastores/ds_raw_energy_blob/paths/2026/11/24/dataset-electric.csv
